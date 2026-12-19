@@ -33,3 +33,6 @@ Ora adds the tabletop, two blocks, position controls and a home pose based on
 the [hardware station configuration](../../../envs/yam-hardware/station/home.json).
 The scene uses nominal dimensions and camera settings. It runs directly in MuJoCo
 with manual or Python control.
+
+See the [Anvil SDK setup](../../../envs/anvil-hardware/README.md) for the
+vendor simulator and scripts to inspect the physical workcell configuration.
