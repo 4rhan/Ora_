@@ -36,3 +36,28 @@ with manual or Python control.
 
 See the [Anvil SDK setup](../../../envs/anvil-hardware/README.md) for the
 vendor simulator and scripts to inspect the physical workcell configuration.
+
+## Run an Ora policy in simulation
+
+Install the rollout dependencies in the OpenYAM environment:
+
+```bash
+uv pip install --python ora/sim/openyam/.venv/bin/python -r ora/sim/openyam/requirements-rollout.txt
+```
+
+Point the controller at an Ora streaming WebSocket. Use a local SSH forward
+if the model server is on the GPU host.
+
+```bash
+source ora/sim/openyam/.venv/bin/activate
+MUJOCO_GL=egl python -m ora.sim.openyam.rollout --model ws://127.0.0.1:18379 --chunks 8
+```
+
+To record the overview camera, add `--video outputs/openyam-ora.mp4` with
+`ffmpeg` installed.
+
+This headless rollout sends the top and two wrist views and both measured
+tool poses. It applies Ora's 30 Hz action chunks through the existing Ora IK
+controller and reports joint movement and peak blue-block lift. It uses a
+nominal station-frame alignment and advances simulation in lockstep, so
+rollout wall time does not measure real-time hardware performance.
