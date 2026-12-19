@@ -1,0 +1,73 @@
+<mujoco model="Anvil OpenYAM bimanual tabletop">
+  <include file="assets/openyam-bimanual.xml"/>
+  <option timestep="0.002" integrator="implicitfast"/>
+  <statistic center="0.38 0 0.24" extent="1.15"/>
+
+  <visual>
+    <global azimuth="135" elevation="-27"/>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.55 0.55 0.55" specular="0.2 0.2 0.2"/>
+  </visual>
+
+  <default>
+    <!-- Hide Anvil's collision hulls by default in the viewer and camera renders. -->
+    <geom group="3"/>
+    <default class="large_joint">
+      <position kp="180" kv="12" forcerange="-27 27"/>
+    </default>
+    <default class="small_joint">
+      <position kp="80" kv="4" forcerange="-7 7"/>
+    </default>
+    <default class="gripper">
+      <position kp="4000" kv="5" ctrlrange="0 0.05" forcerange="-10 10"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0.25 0 1.4" dir="0 0 -1" directional="true" diffuse="0.55 0.55 0.55"/>
+    <geom name="floor" type="plane" pos="0 0 -0.72" size="3 3 0.1" rgba="0.32 0.36 0.38 1" group="0"/>
+    <geom name="table" type="box" pos="0.37 0 0.01" size="0.53 0.5 0.03" rgba="0.66 0.53 0.4 1" group="0"/>
+    <geom name="table_front_left_leg" type="box" pos="0.83 0.43 -0.37" size="0.025 0.025 0.35"
+          rgba="0.24 0.26 0.27 1" group="0"/>
+    <geom name="table_front_right_leg" type="box" pos="0.83 -0.43 -0.37" size="0.025 0.025 0.35"
+          rgba="0.24 0.26 0.27 1" group="0"/>
+    <geom name="table_back_left_leg" type="box" pos="-0.09 0.43 -0.37" size="0.025 0.025 0.35"
+          rgba="0.24 0.26 0.27 1" group="0"/>
+    <geom name="table_back_right_leg" type="box" pos="-0.09 -0.43 -0.37" size="0.025 0.025 0.35"
+          rgba="0.24 0.26 0.27 1" group="0"/>
+    <body name="blue_block" pos="0.43 0.14 0.0601">
+      <freejoint name="blue_block_joint"/>
+      <geom name="blue_block_geom" type="box" size="0.02 0.02 0.02" mass="0.045" rgba="0.08 0.34 0.68 1" group="0"/>
+    </body>
+    <body name="orange_block" pos="0.43 -0.14 0.0601">
+      <freejoint name="orange_block_joint"/>
+      <geom name="orange_block_geom" type="box" size="0.02 0.02 0.02" mass="0.045" rgba="0.9 0.36 0.1 1" group="0"/>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <position name="left_joint_1" class="large_joint" joint="left_joint_1" ctrlrange="-2.61799 3.14159"/>
+    <position name="left_joint_2" class="large_joint" joint="left_joint_2" ctrlrange="0 3.66519"/>
+    <position name="left_joint_3" class="large_joint" joint="left_joint_3" ctrlrange="0 4.01426"/>
+    <position name="left_joint_4" class="small_joint" joint="left_joint_4" ctrlrange="-1.65806 1.65806"/>
+    <position name="left_joint_5" class="small_joint" joint="left_joint_5" ctrlrange="-1.5708 1.5708"/>
+    <position name="left_joint_6" class="small_joint" joint="left_joint_6" ctrlrange="-2.35619 1.8326"/>
+    <position name="left_gripper" class="gripper" joint="left_finger_joint1"/>
+    <position name="right_joint_1" class="large_joint" joint="right_joint_1" ctrlrange="-2.61799 3.14159"/>
+    <position name="right_joint_2" class="large_joint" joint="right_joint_2" ctrlrange="0 3.66519"/>
+    <position name="right_joint_3" class="large_joint" joint="right_joint_3" ctrlrange="0 4.01426"/>
+    <position name="right_joint_4" class="small_joint" joint="right_joint_4" ctrlrange="-1.65806 1.65806"/>
+    <position name="right_joint_5" class="small_joint" joint="right_joint_5" ctrlrange="-1.5708 1.5708"/>
+    <position name="right_joint_6" class="small_joint" joint="right_joint_6" ctrlrange="-2.35619 1.8326"/>
+    <position name="right_gripper" class="gripper" joint="right_finger_joint1"/>
+  </actuator>
+
+  <keyframe>
+    <!-- Arm angles from envs/yam-hardware/station/home.json. Each gripper starts half open. -->
+    <key name="home"
+         qpos="-0.5235988 0.5235988 1.0471976 -1.0471976 0 0 0.025 0.025
+                0.5235988 0.5235988 1.0471976 -1.0471976 0 0 0.025 0.025
+                0.43 0.14 0.0601 1 0 0 0  0.43 -0.14 0.0601 1 0 0 0"
+         ctrl="-0.5235988 0.5235988 1.0471976 -1.0471976 0 0 0.025
+                0.5235988 0.5235988 1.0471976 -1.0471976 0 0 0.025"/>
+  </keyframe>
+</mujoco>

@@ -65,6 +65,8 @@ The UI listens on `127.0.0.1:8770` only. Forward it from your computer with `ssh
 
 The [playground quickstart](docs/playground-quickstart.md) lists hardware requirements and walks through cloning Ora, starting a station and using the UI. For several GPUs, multiple stations or public hosting, follow the [simulation playground guide](docs/launch-sim-playground.md).
 
+To drive the Anvil OpenYAM bimanual station locally, open the [MuJoCo tabletop scene](ora/sim/openyam/README.md).
+
 ### Use the real-robot playground
 
 The same UI runs a real bimanual YAM station. On the GPU host, start the model with the real cameras' shapes.
