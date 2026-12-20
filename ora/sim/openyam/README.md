@@ -1,7 +1,7 @@
-# Anvil OpenYAM bimanual simulation
+# Anvil OpenYAM in Ora's YAM Box layout
 
 Run the MuJoCo tabletop scene from the Ora repository root. The viewer opens
-at the station's home arm angles with both grippers half open.
+at the I2RT station's home arm angles with both Anvil grippers open.
 
 ```bash
 uv run --no-project --python 3.12 --with mujoco==3.2.6 python -m ora.sim.openyam
@@ -10,6 +10,19 @@ uv run --no-project --python 3.12 --with mujoco==3.2.6 python -m ora.sim.openyam
 Use the viewer's **Control** panel to move either arm and gripper. Use **Simulation → Key**
 to reload the `home` keyframe. The camera selector offers `pole_cam`,
 `left_wrist_cam`, and `right_wrist_cam`.
+
+For a comparison, run these in separate terminals from the repository root:
+
+```bash
+MUJOCO_GL=glfw ora/sim/openyam/.venv/bin/python -m ora.sim.openyam --robot anvil
+MUJOCO_GL=glfw ora/sim/openyam/.venv/bin/python -m ora.sim.openyam --robot i2rt
+```
+
+Both launchers load the default pre-inference arm targets, `HOME_Q` in `ora/robot/poses.py`,
+and start with fully open grippers, using each model's own gripper travel. Startup
+and the viewer's `home` reset use these targets. The Ora Anvil rollout uses the
+same loader. Matching joint angles does not make the tool poses exactly equal:
+the two robots retain their own link dimensions, grippers and simulated dynamics.
 
 Run the same scene headlessly to check that both arms and both coupled grippers respond.
 
@@ -24,15 +37,24 @@ six right arm joints, and right gripper. Arm targets are in radians. Each
 gripper target is one finger's travel in metres, from 0 (closed) to 0.05 (open).
 MuJoCo couples the opposing finger to it.
 
-The [URDF](assets/openyam-bimanual.urdf), [MJCF](assets/openyam-bimanual.xml),
-[camera poses](assets/openyam-bimanual-cameras.yaml), and their referenced meshes
-come from [Anvil Hardware at a081f84](https://github.com/anvil-robotics/anvil-hw/tree/a081f845bef0cfe5ae1ccccf84cf6ac57e4ac16a/openyam)
-under the [Apache-2.0 license](assets/LICENSE). Anvil's model sets the arm
-spacing to 610 mm and supplies the nominal camera poses and pinhole projection.
-Ora adds the tabletop, two blocks, position controls and a home pose based on
-the [hardware station configuration](../../../envs/yam-hardware/station/home.json).
-The scene uses nominal dimensions and camera settings. It runs directly in MuJoCo
-with manual or Python control.
+The robot geometry comes from [Anvil Hardware at a081f84](https://github.com/anvil-robotics/anvil-hw/tree/a081f845bef0cfe5ae1ccccf84cf6ac57e4ac16a/openyam)
+under the [Apache-2.0 license](assets/LICENSE). The [MJCF](assets/openyam-bimanual.xml)
+is adapted to Ora's checked-in
+[YAM Box reference](../../../serving/sglang/omni_yam/data/mujoco/yam/yam_box_visual.xml):
+
+- Bases at `(0.2525, ±0.310, 0.780)` metres: **620 mm** apart, with parallel base axes.
+- White work surface at 780 mm, with the reference cell walls and gantry envelope.
+- Reference D405 optical mounts and 58° vertical field of view; wrist mounts are
+  expressed in the Anvil hand frame. Camera housings are simple visual proxies.
+- Default pre-inference arm angles from [Ora's shared HOME_Q](../../robot/poses.py).
+- Ora tool axes on Anvil's actual TCP, with Anvil link geometry, travel and joint
+  limits retained. The TCP is 130 mm along flange Z; I2RT's reference is 134.7 mm.
+
+The [camera manifest](assets/openyam-bimanual-cameras.yaml) describes the adapted
+optical mounts. The [URDF](assets/openyam-bimanual.urdf) remains the unmodified
+upstream Anvil model with its original 610 mm spacing and camera mounts; it does
+**not** describe the adapted simulation. These are nominal configurations, not
+measurements of a physical station. See [physical mounting and deployment](HARDWARE_ALIGNMENT.md).
 
 See the [Anvil SDK setup](../../../envs/anvil-hardware/README.md) for the
 vendor simulator and scripts to inspect the physical workcell configuration.
@@ -59,5 +81,48 @@ To record the overview camera, add `--video outputs/openyam-ora.mp4` with
 This headless rollout sends the top and two wrist views and both measured
 tool poses. It applies Ora's 30 Hz action chunks through the existing Ora IK
 controller and reports joint movement and peak blue-block lift. It uses a
-nominal station-frame alignment and advances simulation in lockstep, so
+shared YAM Box world frame and advances simulation in lockstep, so
 rollout wall time does not measure real-time hardware performance.
+
+### Test-time system identification
+
+Run the blue cube lift four times in order, using the same prompt, policy seed,
+and chunk budget. In each run, the simulator multiplies arm joint commands
+relative to home by 0.70. Both modes measure the response to two small joint
+probes and reset the scene before the lift. Only adaptive mode uses those
+measurements to compensate the commands. Ora's weights stay frozen.
+
+| Run | Robot | Mode |
+| --- | --- | --- |
+| 1 | `i2rt` | `baseline` |
+| 2 | `i2rt` | `adaptive` |
+| 3 | `anvil` | `baseline` |
+| 4 | `anvil` | `adaptive` |
+
+Run 1 from the rollout environment with the Ora model tunnel open:
+
+```bash
+MUJOCO_GL=egl python -m ora.sim.openyam.rollout \
+  --model ws://127.0.0.1:18379 --robot i2rt --mode baseline --gain 0.7 \
+  --seed 0 --chunks 60 --report outputs/system-id/01-i2rt-baseline.json \
+  --video outputs/system-id/01-i2rt-baseline.mp4
+```
+
+Use the matching robot, mode, and fresh output paths for each subsequent run.
+Compare peak lift and longest hold within each robot's pair. A run counts as
+successful if the cube stays at least 5 cm above its starting height for at
+least 0.5 seconds. The two pairs are a pilot to check the setup and look for a
+behavior change. Repeated trials would be needed to estimate success rates.
+
+All cameras render at 1280×720. The head uses the real preset's crop
+`(x=160, y=180, width=960, height=540)`; wrist frames resize to 640×360.
+Servers supporting per-session camera shapes receive those sizes. Fixed-shape
+servers retain their advertised sizes, with an aspect-preserving crop/resize
+after the same station crop. Resizing uses Pillow bilinear interpolation.
+
+Check the base placement, camera transforms across multiple poses, crop pixels,
+and Ora's no-op and Cartesian action coordinates without a model server:
+
+```bash
+ora/sim/openyam/.venv/bin/python -m unittest ora.tests.sim.test_openyam_alignment -v
+```

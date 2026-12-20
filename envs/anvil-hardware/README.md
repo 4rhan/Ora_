@@ -3,6 +3,8 @@
 This environment is for the Anvil SDK and its bundled MuJoCo backend. It is
 separate from Ora's `yam-hardware` environment for i2rt arms and from the
 [standalone OpenYAM scene](../../ora/sim/openyam/README.md).
+That scene now uses Ora's YAM Box mounting and camera layout. The SDK's stock
+presets remain unchanged; see the [mounting targets and deployment boundary](../../ora/sim/openyam/HARDWARE_ALIGNMENT.md).
 
 From the Ora checkout, set up the environment once:
 

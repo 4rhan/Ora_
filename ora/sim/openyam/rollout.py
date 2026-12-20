@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import json
 import subprocess
 import time
 from collections.abc import Callable
@@ -10,10 +11,12 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+from PIL import Image
 
+from ora.playground.presets import PRESETS
 from ora.robot.client import StreamingPolicyClient
 from ora.robot.controllers import VirtualLeaderEefController
-from ora.sim.openyam import SCENE_PATH
+from ora.sim.openyam import load_model
 
 SIDES = ("left", "right")
 CAMERAS = {
@@ -25,49 +28,91 @@ ACTION_SPACE = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
 CONTROL_HZ = 30
 HORIZON = 5
 GRIPPERS = [6, 13]
-# Match the origin used by Ora's reference real YAM Box station.
-REFERENCE_MIDPOINT = np.array([0.2525, 0.0, 0.780])
+ARM_JOINTS = [*range(6), *range(7, 13)]
+HOLD_TICKS = CONTROL_HZ // 2
+CAMERA_PIPELINE = dict(zip(CAMERAS, PRESETS["real"]["camera_pipeline"], strict=True))
+MODEL_SHAPES = {
+    key: tuple(map(int, shape.split("x")))
+    for key, shape in zip(CAMERAS, PRESETS["real"]["camera_shapes"], strict=True)
+}
+
+
+def model_frame(image: np.ndarray, key: str, shape: tuple[int, int]) -> np.ndarray:
+    """Apply the real station's crop, then resize to the server's model shape."""
+    crop = CAMERA_PIPELINE[key]["crop"]
+    if crop is not None:
+        x, y, width, height = crop
+        image = image[y : y + height, x : x + width]
+    height, width = shape
+    # Preserve the station view if a fixed-contract server requests another aspect.
+    h, w = image.shape[:2]
+    if w * height > h * width:
+        cut = h * width // height
+        image = image[:, (w - cut) // 2 : (w - cut) // 2 + cut]
+    else:
+        cut = w * height // width
+        image = image[(h - cut) // 2 : (h - cut) // 2 + cut]
+    return np.asarray(Image.fromarray(image).resize((width, height), Image.Resampling.BILINEAR)).copy()
 
 
 class OpenYamRollout:
-    def __init__(self, camera_shapes: list[tuple[int, int]]) -> None:
-        spec = mujoco.MjSpec.from_file(str(SCENE_PATH))
-        arm_joints = [[f"{side}_joint_{joint}" for joint in range(1, 7)] for side in SIDES]
-        self.tcp_sites = [f"{side}_ora_tcp" for side in SIDES]
-        for side, site in zip(SIDES, self.tcp_sites, strict=True):
-            # Anvil's hand is rotated 90° about flange Z. Ora's grasp axes are rotated 180°.
-            spec.body(f"{side}_hand_tcp").add_site(
-                name=site, quat=[np.sqrt(0.5), 0, 0, np.sqrt(0.5)], group=4, size=[0.003, 0.003, 0.003]
-            )
-        model = self.model = spec.compile()
-        model.vis.global_.offheight = max(height for height, _ in camera_shapes)
-        model.vis.global_.offwidth = max(width for _, width in camera_shapes)
+    def __init__(self, camera_shapes: list[tuple[int, int]], *, robot="anvil", gain=1.0) -> None:
+        joint_prefix = "joint" if robot == "i2rt" else "joint_"
+        arm_joints = [[f"{side}_{joint_prefix}{joint}" for joint in range(1, 7)] for side in SIDES]
+        site_suffix = "grasp_site" if robot == "i2rt" else "ora_tcp"
+        self.tcp_sites = [f"{side}_{site_suffix}" for side in SIDES]
+        model = self.model = load_model(robot, tabletop_task=True)
+        model.vis.global_.offheight = max(720, *(height for height, _ in camera_shapes))
+        model.vis.global_.offwidth = max(1280, *(width for _, width in camera_shapes))
         self.data = mujoco.MjData(model)
-        mujoco.mj_resetDataKeyframe(model, self.data, model.key("home").id)
-        mujoco.mj_step(model, self.data, nstep=250)
-
-        base_midpoint = np.mean([self.data.body(f"{side}_base_link").xpos for side in SIDES], axis=0)
-        self.frame_offset = REFERENCE_MIDPOINT - base_midpoint
         self.controller = VirtualLeaderEefController(
             model,
             [name for joints in arm_joints for name in joints],
             self.tcp_sites,
-            ik_frame_origins=(self.frame_offset, self.frame_offset),
             continuity_cost=0.2,
         )
-        self.joint_names = [
-            name for side, joints in zip(SIDES, arm_joints, strict=True) for name in (*joints, f"{side}_finger_joint1")
-        ]
+        finger_suffix = "left_finger" if robot == "i2rt" else "finger_joint1"
+        fingers = [f"{side}_{finger_suffix}" for side in SIDES]
+        self.joint_names = [name for joints, finger in zip(arm_joints, fingers, strict=True) for name in (*joints, finger)]
         self.actuator_names = [
             name for side, joints in zip(SIDES, arm_joints, strict=True) for name in (*joints, f"{side}_gripper")
         ]
-        self.gripper_openings = np.array([model.joint(f"{side}_finger_joint1").range[1] for side in SIDES])
+        self.gripper_openings = np.array([model.joint(name).range[1] for name in fingers])
+        self.actuator_ids = [model.actuator(name).id for name in self.actuator_names]
+        self.arm_ranges = np.array([model.joint(self.joint_names[i]).range for i in ARM_JOINTS])
+        self.home_commands = model.key("home").ctrl[self.actuator_ids].copy()
+        self.gain = gain
+        self.correction = np.ones(len(ARM_JOINTS))
+        self.record_frame: Callable[[], None] | None = None
+        self.reset()
+
+    def reset(self) -> None:
+        mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
+        mujoco.mj_step(self.model, self.data, nstep=250)
+        mujoco.mj_forward(self.model, self.data)
         self.blue_start_z = float(self.data.body("blue_block").xpos[2])
         self.blue_max_z = self.blue_start_z
+        self.lift_streak = self.max_lift_streak = 0
         self.start_time = float(self.data.time)
         self.control_tick = 0
         self.target = self.measured_joints()
-        self.record_frame: Callable[[], None] | None = None
+
+    def estimate_gain(self) -> np.ndarray:
+        """Fit each arm joint's response from two settled, free-space probes."""
+        probe = 0.08
+        endpoints = []
+        for direction in (-1, 1):
+            self.reset()
+            target = self.target.copy()
+            target[ARM_JOINTS] = self.home_commands[ARM_JOINTS] + direction * probe
+            samples = []
+            for tick in range(CONTROL_HZ):
+                self.step(target)
+                if tick >= CONTROL_HZ - 6:
+                    samples.append(self.measured_joints()[ARM_JOINTS])
+            endpoints.append(np.mean(samples, axis=0))
+        self.reset()
+        return (endpoints[1] - endpoints[0]) / (2 * probe)
 
     def measured_joints(self) -> np.ndarray:
         measured = np.array([self.data.joint(name).qpos[0] for name in self.joint_names])
@@ -79,13 +124,19 @@ class OpenYamRollout:
         grippers = self.measured_joints()[GRIPPERS]
         for name, gripper in zip(self.tcp_sites, grippers, strict=True):
             site = self.data.site(name)
-            state.extend(site.xpos + self.frame_offset)
+            state.extend(site.xpos)
             state.extend(site.xmat.reshape(3, 3)[:, :2].T.ravel())
             state.append(gripper)
         return np.asarray(state, dtype=np.float32)
 
     def step(self, target: np.ndarray) -> None:
         commands = target.copy()
+        home = self.home_commands[ARM_JOINTS]
+        commands[ARM_JOINTS] = home + self.gain * np.clip(
+            self.correction * (commands[ARM_JOINTS] - home),
+            self.arm_ranges[:, 0] - home,
+            self.arm_ranges[:, 1] - home,
+        )
         commands[GRIPPERS] = (1.0 - commands[GRIPPERS]) * self.gripper_openings
         for name, command in zip(self.actuator_names, commands, strict=True):
             self.data.actuator(name).ctrl[0] = command
@@ -97,6 +148,9 @@ class OpenYamRollout:
         if self.data.warning.number.any() or not np.isfinite(self.data.qpos).all():
             raise RuntimeError("MuJoCo reported a numerical warning during action playback")
         self.blue_max_z = max(self.blue_max_z, float(self.data.body("blue_block").xpos[2]))
+        lift = float(self.data.body("blue_block").xpos[2]) - self.blue_start_z
+        self.lift_streak = self.lift_streak + 1 if lift >= 0.05 else 0
+        self.max_lift_streak = max(self.max_lift_streak, self.lift_streak)
         if self.record_frame is not None:
             self.record_frame()
 
@@ -114,8 +168,8 @@ def record_video(sim: OpenYamRollout, path: Path):
     sim.model.vis.global_.offwidth = max(sim.model.vis.global_.offwidth, width)
     sim.model.vis.global_.offheight = max(sim.model.vis.global_.offheight, height)
     camera = mujoco.MjvCamera()
-    camera.lookat[:] = [0.36, 0.0, 0.18]
-    camera.distance, camera.azimuth, camera.elevation = 1.48, 140.0, -37.0
+    camera.lookat[:] = [0.48, 0.0, 1.0]
+    camera.distance, camera.azimuth, camera.elevation = 2.0, 90.0, -85.0
     command = [
         "ffmpeg",
         "-nostdin",
@@ -160,7 +214,10 @@ def record_video(sim: OpenYamRollout, path: Path):
                 raise RuntimeError("ffmpeg failed to encode the rollout video")
 
 
-async def run_rollout(model_url: str, prompt: str, chunks: int, video: Path | None) -> None:
+async def run_rollout(
+    model_url: str, prompt: str, chunks: int, video: Path | None, *,
+    robot="anvil", gain=1.0, mode=None, seed=None,
+) -> dict:
     async with StreamingPolicyClient(model_url, robot_id="openyam-sim", timeout_s=45.0) as policy:
         hello = policy.hello
         if (hello["action_space_id"], hello["state_dim"], hello["action_horizon"], hello["action_dim"]) != (
@@ -175,25 +232,29 @@ async def run_rollout(model_url: str, prompt: str, chunks: int, video: Path | No
         camera_keys = hello["camera_keys"]
         if set(camera_keys) != set(CAMERAS) or len(camera_keys) != len(CAMERAS):
             raise ValueError(f"unexpected model camera keys: {camera_keys}")
-        camera_shapes = [tuple(shape[:2]) for shape in hello["camera_shapes"]]
-        sim = OpenYamRollout(camera_shapes)
+        camera_shapes = (
+            [MODEL_SHAPES[key] for key in camera_keys]
+            if hello.get("max_image_tokens") is not None
+            else [tuple(shape[:2]) for shape in hello["camera_shapes"]]
+        )
+        sim = OpenYamRollout(camera_shapes, robot=robot, gain=gain)
+        estimated = sim.estimate_gain() if mode is not None else None
+        if mode == "adaptive":
+            # Limit amplification when the probe has weak or non-monotonic motion.
+            sim.correction = 1.0 / np.clip(estimated, 0.5, 1.0)
         start = sim.measured_joints()
-        await policy.start(prompt)
+        await policy.start(prompt, seed=seed, camera_shapes=[(*shape, 3) for shape in camera_shapes])
         pending = None
         executed = 0
         with ExitStack() as stack:
             if video is not None:
                 stack.enter_context(record_video(sim, video))
-            renderers = {
-                shape: stack.enter_context(mujoco.Renderer(sim.model, height=shape[0], width=shape[1]))
-                for shape in dict.fromkeys(camera_shapes)
-            }
+            renderer = stack.enter_context(mujoco.Renderer(sim.model, height=720, width=1280))
             for index in range(chunks):
                 frames = []
                 for key, shape in zip(camera_keys, camera_shapes, strict=True):
-                    renderer = renderers[shape]
                     renderer.update_scene(sim.data, camera=CAMERAS[key])
-                    frames.append(renderer.render().copy())
+                    frames.append(model_frame(renderer.render(), key, shape))
                 anchor = sim.measured_state()
                 t0 = time.monotonic()
                 turn = await policy.act(frames, anchor)
@@ -216,10 +277,28 @@ async def run_rollout(model_url: str, prompt: str, chunks: int, video: Path | No
                 executed += 1
         if not executed:
             raise RuntimeError("The policy closed before producing an action chunk")
-        delta = np.max(np.abs((sim.measured_joints() - start)[[i for i in range(14) if i not in GRIPPERS]]))
+        delta = np.max(np.abs((sim.measured_joints() - start)[ARM_JOINTS]))
         print(f"Executed {executed} chunks ({sim.data.time - sim.start_time:.3f}s simulated)")
         print(f"Largest final arm-joint change: {delta:.4f} rad")
         print(f"Blue block peak lift: {sim.blue_max_z - sim.blue_start_z:.4f} m")
+        print(f"Longest hold above 5 cm: {sim.max_lift_streak / CONTROL_HZ:.2f}s")
+        return {
+            "robot": robot,
+            "mode": mode,
+            "injected_joint_gain": gain,
+            "estimated_joint_gains": estimated.tolist() if estimated is not None else None,
+            "command_multipliers": sim.correction.tolist(),
+            "arm_joints": [sim.joint_names[i] for i in ARM_JOINTS],
+            "prompt": prompt,
+            "policy_seed": seed,
+            "requested_chunks": chunks,
+            "executed_chunks": executed,
+            "sim_seconds": float(sim.data.time - sim.start_time),
+            "peak_lift_m": sim.blue_max_z - sim.blue_start_z,
+            "final_lift_m": float(sim.data.body("blue_block").xpos[2]) - sim.blue_start_z,
+            "longest_hold_s": sim.max_lift_streak / CONTROL_HZ,
+            "success": sim.max_lift_streak >= HOLD_TICKS,
+        }
 
 
 def main() -> None:
@@ -228,12 +307,28 @@ def main() -> None:
     parser.add_argument("--prompt", default="Pick up the blue cube.")
     parser.add_argument("--chunks", type=int, default=8)
     parser.add_argument("--video", type=Path, help="record the simulator view as an MP4 with ffmpeg")
+    parser.add_argument("--robot", choices=("i2rt", "anvil"), default="anvil")
+    parser.add_argument("--gain", type=float, default=1.0, help="simulated arm command gain around home")
+    parser.add_argument("--mode", choices=("baseline", "adaptive"), help="run the calibration probes with or without correction")
+    parser.add_argument("--seed", type=int, help="policy sampling seed")
+    parser.add_argument("--report", type=Path, help="write settings and outcome to JSON")
     args = parser.parse_args()
     if args.chunks < 1:
         parser.error("--chunks must be positive")
-    if args.video is not None and args.video.exists():
-        parser.error(f"video already exists: {args.video}")
-    asyncio.run(run_rollout(args.model, args.prompt, args.chunks, args.video))
+    if not 0.0 < args.gain <= 1.0:
+        parser.error("--gain must be in (0, 1]")
+    for path in (args.video, args.report):
+        if path is not None and path.exists():
+            parser.error(f"output already exists: {path}")
+    report = asyncio.run(run_rollout(
+        args.model, args.prompt, args.chunks, args.video,
+        robot=args.robot, gain=args.gain, mode=args.mode, seed=args.seed,
+    ))
+    if args.report is not None:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        with args.report.open("x") as output:
+            json.dump(report, output, indent=2)
+            output.write("\n")
 
 
 if __name__ == "__main__":

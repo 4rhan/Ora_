@@ -5,7 +5,7 @@ import argparse
 import mujoco
 import numpy as np
 
-from ora.sim.openyam import SCENE_PATH
+from ora.sim.openyam import load_model
 
 
 def check_motion(model: mujoco.MjModel, data: mujoco.MjData) -> None:
@@ -32,10 +32,13 @@ def check_motion(model: mujoco.MjModel, data: mujoco.MjData) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--robot", choices=("anvil", "i2rt"), default="anvil", help="simulator to view")
     parser.add_argument("--check", action="store_true", help="verify both arms and grippers without opening a window")
     args = parser.parse_args()
+    if args.check and args.robot != "anvil":
+        parser.error("--check exercises Anvil actuators; use --robot anvil")
 
-    model = mujoco.MjModel.from_xml_path(str(SCENE_PATH))
+    model = load_model(args.robot)
     data = mujoco.MjData(model)
     mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
     mujoco.mj_forward(model, data)

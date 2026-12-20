@@ -1,20 +1,15 @@
-# Each camera's nominal pose in the frame it is fixed to, from openyam-bimanual.urdf. A camera on an arm is in the
-# link it is fixed to, and its pose in the robot's root is that link's forward kinematics at the arm's joint
-# angles.
-#
-# xyz_m and quat_xyzw are the camera frame's pose in `frame`, T_frame_camera: they map a point in camera
-# coordinates into `frame`. The camera frame is the optical one, at the front of the lens: z out of the lens,
-# x right in the image, y down.
+# YAM Box matching optical mounts in the adapted MJCF (metres, quaternion XYZW).
+# These require physical D405 mounts; the upstream Anvil URDF retains the stock mounts.
 cameras:
   pole_cam:
     frame: world
-    xyz_m: [0.15530, 0.00000, 0.70540]
-    quat_xyzw: [-0.68301, 0.68301, -0.18301, 0.18301]
+    xyz_m: [0.0860051, -1.73472347598e-18, 1.7043205]
+    quat_xyzw: [-0.683012897334, 0.683012897334, -0.183011972491, 0.183011972491]
   left_wrist_cam:
     frame: left_hand
-    xyz_m: [0.07400, 0.00100, 0.00900]
-    quat_xyzw: [-0.28364, -0.28364, 0.64773, 0.64772]
+    xyz_m: [0.095000007211637, 0.0016995969489591, 0.012]
+    quat_xyzw: [-0.29914225023172, -0.29914098108083, 0.64071253469619, 0.6407152530161]
   right_wrist_cam:
     frame: right_hand
-    xyz_m: [0.07400, 0.00100, 0.00900]
-    quat_xyzw: [-0.28364, -0.28364, 0.64773, 0.64772]
+    xyz_m: [0.095000007211637, 0.0016995969489591, 0.012]
+    quat_xyzw: [-0.29914225023172, -0.29914098108083, 0.64071253469619, 0.6407152530161]
