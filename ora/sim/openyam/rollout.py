@@ -17,6 +17,8 @@ from ora.playground.presets import PRESETS
 from ora.robot.client import StreamingPolicyClient
 from ora.robot.controllers import VirtualLeaderEefController
 from ora.sim.openyam import load_model
+from ora.sim.openyam.ycb import OBJECTS, PACK_OBJECTS
+from ora.sim.openyam.ycb import box_placements as ycb_box_placements
 
 SIDES = ("left", "right")
 CAMERAS = {
@@ -36,6 +38,8 @@ TASK_PROMPTS = {
         "Put both cubes inside the open gray box. Use the left hand for the blue cube first, "
         "then the right hand for the orange cube. Release each cube inside the box."
     ),
+    "ycb-lift": "Pick up the selected YCB object.",
+    "ycb-pack": "Put the selected YCB objects inside the open gray box and release them.",
 }
 CAMERA_PIPELINE = dict(zip(CAMERAS, PRESETS["real"]["camera_pipeline"], strict=True))
 MODEL_SHAPES = {
@@ -63,13 +67,20 @@ def model_frame(image: np.ndarray, key: str, shape: tuple[int, int]) -> np.ndarr
 
 
 class OpenYamRollout:
-    def __init__(self, camera_shapes: list[tuple[int, int]], *, robot="anvil", gain=1.0, task="lift-blue") -> None:
+    def __init__(
+        self, camera_shapes: list[tuple[int, int]], *, robot="anvil", gain=1.0, task="lift-blue", objects=None,
+    ) -> None:
         self.task = task
+        self.is_ycb = task.startswith("ycb-")
+        self.has_box = task in ("put-cubes-in-box", "ycb-pack")
+        selected = tuple(objects or PACK_OBJECTS) if self.is_ycb else None
+        self.object_names = selected or ("blue_block", "orange_block")
+        self.primary_object = self.object_names[0]
         joint_prefix = "joint" if robot == "i2rt" else "joint_"
         arm_joints = [[f"{side}_{joint_prefix}{joint}" for joint in range(1, 7)] for side in SIDES]
         site_suffix = "grasp_site" if robot == "i2rt" else "ora_tcp"
         self.tcp_sites = [f"{side}_{site_suffix}" for side in SIDES]
-        model = self.model = load_model(robot, tabletop_task=True, box_task=task == "put-cubes-in-box")
+        model = self.model = load_model(robot, tabletop_task=True, box_task=self.has_box, ycb_objects=selected)
         model.vis.global_.offheight = max(720, *(height for height, _ in camera_shapes))
         model.vis.global_.offwidth = max(1280, *(width for _, width in camera_shapes))
         self.data = mujoco.MjData(model)
@@ -98,7 +109,7 @@ class OpenYamRollout:
         mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
         mujoco.mj_step(self.model, self.data, nstep=250)
         mujoco.mj_forward(self.model, self.data)
-        self.blue_start_z = float(self.data.body("blue_block").xpos[2])
+        self.blue_start_z = float(self.data.body(self.primary_object).xpos[2])
         self.blue_max_z = self.blue_start_z
         self.lift_streak = self.max_lift_streak = 0
         self.box_streak = 0
@@ -108,6 +119,8 @@ class OpenYamRollout:
 
     def box_placements(self) -> dict[str, bool]:
         """Count complete cube footprints, stable support and release from robot geoms."""
+        if self.is_ycb:
+            return ycb_box_placements(self.model, self.data, self.object_names)
         bottom = self.model.geom("box_bottom")
         centre = bottom.pos[:2]
         half_size = np.array([0.10, 0.14])
@@ -184,11 +197,11 @@ class OpenYamRollout:
         mujoco.mj_forward(self.model, self.data)
         if self.data.warning.number.any() or not np.isfinite(self.data.qpos).all():
             raise RuntimeError("MuJoCo reported a numerical warning during action playback")
-        self.blue_max_z = max(self.blue_max_z, float(self.data.body("blue_block").xpos[2]))
-        lift = float(self.data.body("blue_block").xpos[2]) - self.blue_start_z
+        self.blue_max_z = max(self.blue_max_z, float(self.data.body(self.primary_object).xpos[2]))
+        lift = float(self.data.body(self.primary_object).xpos[2]) - self.blue_start_z
         self.lift_streak = self.lift_streak + 1 if lift >= 0.05 else 0
         self.max_lift_streak = max(self.max_lift_streak, self.lift_streak)
-        if self.task == "put-cubes-in-box":
+        if self.has_box:
             self.box_streak = self.box_streak + 1 if all(self.box_placements().values()) else 0
         if self.record_frame is not None:
             self.record_frame()
@@ -255,7 +268,7 @@ def record_video(sim: OpenYamRollout, path: Path):
 
 async def run_rollout(
     model_url: str, prompt: str, chunks: int, video: Path | None, *,
-    robot="anvil", gain=1.0, mode=None, seed=None, task="lift-blue",
+    robot="anvil", gain=1.0, mode=None, seed=None, task="lift-blue", objects=None, stop_on_success=False,
 ) -> dict:
     async with StreamingPolicyClient(model_url, robot_id="openyam-sim", timeout_s=45.0) as policy:
         hello = policy.hello
@@ -276,7 +289,7 @@ async def run_rollout(
             if hello.get("max_image_tokens") is not None
             else [tuple(shape[:2]) for shape in hello["camera_shapes"]]
         )
-        sim = OpenYamRollout(camera_shapes, robot=robot, gain=gain, task=task)
+        sim = OpenYamRollout(camera_shapes, robot=robot, gain=gain, task=task, objects=objects)
         estimated = sim.estimate_gain() if mode is not None else None
         if mode == "adaptive":
             # Limit amplification when the probe has weak or non-monotonic motion.
@@ -306,6 +319,10 @@ async def run_rollout(
                 else:
                     sim.execute(*pending)
                     executed += 1
+                if stop_on_success and sim.has_box and sim.box_streak >= CONTROL_HZ:
+                    pending = None
+                    print("All requested objects placed and released for one second.", flush=True)
+                    break
                 if turn.actions is None:
                     pending = None
                     break
@@ -319,12 +336,12 @@ async def run_rollout(
         delta = np.max(np.abs((sim.measured_joints() - start)[ARM_JOINTS]))
         print(f"Executed {executed} chunks ({sim.data.time - sim.start_time:.3f}s simulated)")
         print(f"Largest final arm-joint change: {delta:.4f} rad")
-        print(f"Blue block peak lift: {sim.blue_max_z - sim.blue_start_z:.4f} m")
+        print(f"{sim.primary_object} peak lift: {sim.blue_max_z - sim.blue_start_z:.4f} m")
         print(f"Longest hold above 5 cm: {sim.max_lift_streak / CONTROL_HZ:.2f}s")
-        placements = sim.box_placements() if task == "put-cubes-in-box" else None
+        placements = sim.box_placements() if sim.has_box else None
         success = sim.box_streak >= HOLD_TICKS if placements is not None else sim.max_lift_streak >= HOLD_TICKS
         if placements is not None:
-            print(f"Released cubes inside box: {sum(placements.values())}/2; task success: {success}")
+            print(f"Released objects inside box: {sum(placements.values())}/{len(placements)}; task success: {success}")
         return {
             "robot": robot,
             "mode": mode,
@@ -334,17 +351,19 @@ async def run_rollout(
             "arm_joints": [sim.joint_names[i] for i in ARM_JOINTS],
             "prompt": prompt,
             "task": task,
+            "objects": list(sim.object_names),
+            "primary_object": sim.primary_object,
             "policy_seed": seed,
             "requested_chunks": chunks,
             "executed_chunks": executed,
             "sim_seconds": float(sim.data.time - sim.start_time),
             "peak_lift_m": sim.blue_max_z - sim.blue_start_z,
-            "final_lift_m": float(sim.data.body("blue_block").xpos[2]) - sim.blue_start_z,
+            "final_lift_m": float(sim.data.body(sim.primary_object).xpos[2]) - sim.blue_start_z,
             "longest_hold_s": sim.max_lift_streak / CONTROL_HZ,
             "box_placements": placements,
             "final_box_hold_s": sim.box_streak / CONTROL_HZ,
-            "final_cube_positions": {
-                colour: sim.data.body(f"{colour}_block").xpos.tolist() for colour in ("blue", "orange")
+            "final_object_positions": {
+                name: sim.data.body(name).xpos.tolist() for name in sim.object_names
             },
             "success": success,
         }
@@ -355,6 +374,10 @@ def main() -> None:
     parser.add_argument("--model", required=True, help="Ora streaming WebSocket URL")
     parser.add_argument("--prompt", help="override the selected task's instruction")
     parser.add_argument("--task", choices=tuple(TASK_PROMPTS), default="lift-blue")
+    parser.add_argument("--objects", nargs="+", choices=OBJECTS, help="selected YCB objects; first is the lift target")
+    parser.add_argument(
+        "--stop-on-success", action="store_true", help="stop after all objects stay placed for one second"
+    )
     parser.add_argument("--chunks", type=int, default=8)
     parser.add_argument("--video", type=Path, help="record the simulator view as an MP4 with ffmpeg")
     parser.add_argument("--robot", choices=("i2rt", "anvil"), default="anvil")
@@ -367,14 +390,24 @@ def main() -> None:
         parser.error("--chunks must be positive")
     if not 0.0 < args.gain <= 1.0:
         parser.error("--gain must be in (0, 1]")
-    if args.task == "put-cubes-in-box" and args.robot != "anvil":
-        parser.error("the box task currently uses --robot anvil")
+    if (args.task == "put-cubes-in-box" or args.task.startswith("ycb-")) and args.robot != "anvil":
+        parser.error("box and YCB tasks currently use --robot anvil")
+    if args.objects and not args.task.startswith("ycb-"):
+        parser.error("--objects requires --task ycb-lift or ycb-pack")
+    objects = tuple(args.objects or PACK_OBJECTS) if args.task.startswith("ycb-") else None
+    prompt = args.prompt or TASK_PROMPTS[args.task]
+    if args.prompt is None and args.task == "ycb-pack":
+        names = ", ".join(name.replace("_", " ") for name in objects)
+        prompt = f"Put the following objects inside the open gray box: {names}. Release every object inside the box."
+    elif args.prompt is None and args.task == "ycb-lift":
+        prompt = f"Pick up the {objects[0].replace('_', ' ')}."
     for path in (args.video, args.report):
         if path is not None and path.exists():
             parser.error(f"output already exists: {path}")
     report = asyncio.run(run_rollout(
-        args.model, args.prompt or TASK_PROMPTS[args.task], args.chunks, args.video,
+        args.model, prompt, args.chunks, args.video,
         robot=args.robot, gain=args.gain, mode=args.mode, seed=args.seed, task=args.task,
+        objects=objects, stop_on_success=args.stop_on_success,
     ))
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)

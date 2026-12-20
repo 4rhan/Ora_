@@ -90,6 +90,40 @@ Success requires both complete cube footprints inside the box, supported by the
 box or the other cube, moving below 3 cm/s, and without contact with the robot,
 for at least the final 0.5 seconds. A pickup or one cube in the box does not pass.
 
+## YCB objects
+
+The repository includes six textured YCB objects with convex collision meshes:
+mustard bottle, tomato soup can, cracker box, gelatin box, banana, and lemon.
+View all six, or a box task with one to three selected objects:
+
+```bash
+MUJOCO_GL=glfw ora/sim/openyam/.venv/bin/python -m ora.sim.openyam --scene ycb
+MUJOCO_GL=glfw ora/sim/openyam/.venv/bin/python -m ora.sim.openyam \
+  --scene ycb-box --objects tomato_soup_can gelatin_box lemon
+```
+
+Run packing tasks against Ora by changing the object selection. These commands
+use the local SSH tunnel; on SRA itself, use `ws://127.0.0.1:18060`:
+
+```bash
+MUJOCO_GL=egl ora/sim/openyam/.venv/bin/python -m ora.sim.openyam.rollout \
+  --model ws://127.0.0.1:18379 --task ycb-pack --objects tomato_soup_can \
+  --seed 0 --chunks 120 --stop-on-success --report outputs/ycb-1.json --video outputs/ycb-1.mp4
+```
+
+For two objects use `--objects tomato_soup_can gelatin_box --chunks 180`; for
+three add `lemon` and use `--chunks 240`. Give each run unique report/video names.
+The default instruction names every selected object. `--prompt` overrides it.
+Use `--task ycb-lift --objects mustard_bottle` for a single-object lift instead;
+the first selected object is its target. Custom instructions retain the selected
+task's measured goal criteria.
+
+Packing counts complete collision footprints, stable support, and release from
+the robot. `--stop-on-success` stops after all selected objects stay placed for
+one second; otherwise the report evaluates the final half-second. Objects are
+real size and retain their source masses; collision and friction approximations
+are described in the [asset notes](assets/ycb/README.md).
+
 This headless rollout sends the top and two wrist views and both measured
 tool poses. It applies Ora's 30 Hz action chunks through the existing Ora IK
 controller and reports joint movement and peak blue-block lift. It uses a

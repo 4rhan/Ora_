@@ -6,6 +6,7 @@ import mujoco
 import numpy as np
 
 from ora.sim.openyam import load_model
+from ora.sim.openyam.ycb import OBJECTS, PACK_OBJECTS
 
 
 def check_motion(model: mujoco.MjModel, data: mujoco.MjData) -> None:
@@ -33,12 +34,19 @@ def check_motion(model: mujoco.MjModel, data: mujoco.MjData) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--robot", choices=("anvil", "i2rt"), default="anvil", help="simulator to view")
+    parser.add_argument("--scene", choices=("cubes", "box", "ycb", "ycb-box"), default="cubes")
+    parser.add_argument("--objects", nargs="+", choices=OBJECTS, help="YCB objects to include")
     parser.add_argument("--check", action="store_true", help="verify both arms and grippers without opening a window")
     args = parser.parse_args()
     if args.check and args.robot != "anvil":
         parser.error("--check exercises Anvil actuators; use --robot anvil")
 
-    model = load_model(args.robot)
+    if args.objects and "ycb" not in args.scene:
+        parser.error("--objects requires --scene ycb or ycb-box")
+    ycb_objects = None
+    if "ycb" in args.scene:
+        ycb_objects = args.objects or (PACK_OBJECTS if args.scene == "ycb-box" else OBJECTS)
+    model = load_model(args.robot, box_task=args.scene in ("box", "ycb-box"), ycb_objects=ycb_objects)
     data = mujoco.MjData(model)
     mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
     mujoco.mj_forward(model, data)
