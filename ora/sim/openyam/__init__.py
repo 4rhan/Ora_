@@ -5,17 +5,20 @@ from pathlib import Path
 from ora.robot.poses import HOME_Q
 
 SCENE_PATH = Path(__file__).with_name("scene.xml")
+BOX_SCENE_PATH = Path(__file__).with_name("box_scene.xml")
 REPO_ROOT = Path(__file__).resolve().parents[3]
 I2RT_SCENE_PATH = REPO_ROOT / "serving/sglang/omni_yam/data/mujoco/yam/yam_box_visual.xml"
 
 
-def load_model(robot="anvil", *, tabletop_task=False):
+def load_model(robot="anvil", *, tabletop_task=False, box_task=False):
     """Load either simulator with the same station home targets and open jaws."""
     import mujoco
 
     if robot not in ("anvil", "i2rt"):
         raise ValueError(f"unknown robot: {robot}")
-    path = SCENE_PATH if robot == "anvil" else I2RT_SCENE_PATH
+    if box_task and robot != "anvil":
+        raise ValueError("the box task currently uses the Anvil scene")
+    path = (BOX_SCENE_PATH if box_task else SCENE_PATH) if robot == "anvil" else I2RT_SCENE_PATH
     if robot == "i2rt" and tabletop_task:
         spec = mujoco.MjSpec.from_file(str(path))
         table = spec.body("play_table").first_geom()

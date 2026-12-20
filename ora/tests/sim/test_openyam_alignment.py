@@ -125,6 +125,29 @@ class OpenYamAlignmentTest(unittest.TestCase):
         self.assertFalse(sim.data.warning.number.any())
         self.assertTrue(np.isfinite(sim.measured_state()).all())
 
+    def test_box_task_counts_released_settled_cubes_and_rejects_partial_placement(self):
+        from ora.sim.openyam.rollout import MODEL_SHAPES, OpenYamRollout
+
+        sim = OpenYamRollout(list(MODEL_SHAPES.values()), task="put-cubes-in-box")
+        self.assertEqual(sim.box_placements(), {"blue": False, "orange": False})
+        for colour, y in (("blue", 0.05), ("orange", -0.05)):
+            sim.data.joint(f"{colour}_block_joint").qpos[:] = [0.75, y, 0.8101, 1, 0, 0, 0]
+        self.mj.mj_forward(sim.model, sim.data)
+        for _ in range(30):
+            sim.step(sim.target)
+        self.assertEqual(sim.box_placements(), {"blue": True, "orange": True})
+        self.assertGreaterEqual(sim.box_streak, 15)
+        joint = sim.data.joint("blue_block_joint")
+        # Its centre is inside, but the rotated cube protrudes through the box wall.
+        joint.qpos[:] = [0.67, 0.05, 0.81, np.cos(np.pi / 8), 0, 0, np.sin(np.pi / 8)]
+        joint.qvel[:] = 0
+        self.mj.mj_forward(sim.model, sim.data)
+        self.assertFalse(sim.box_placements()["blue"])
+        # A cube above the opening without support is not a completed placement.
+        joint.qpos[:] = [0.75, 0.05, 0.86, 1, 0, 0, 0]
+        self.mj.mj_forward(sim.model, sim.data)
+        self.assertFalse(sim.box_placements()["blue"])
+
 
 if __name__ == "__main__":
     unittest.main()

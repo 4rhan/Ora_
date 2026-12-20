@@ -30,6 +30,13 @@ HORIZON = 5
 GRIPPERS = [6, 13]
 ARM_JOINTS = [*range(6), *range(7, 13)]
 HOLD_TICKS = CONTROL_HZ // 2
+TASK_PROMPTS = {
+    "lift-blue": "Pick up the blue cube.",
+    "put-cubes-in-box": (
+        "Put both cubes inside the open gray box. Use the left hand for the blue cube first, "
+        "then the right hand for the orange cube. Release each cube inside the box."
+    ),
+}
 CAMERA_PIPELINE = dict(zip(CAMERAS, PRESETS["real"]["camera_pipeline"], strict=True))
 MODEL_SHAPES = {
     key: tuple(map(int, shape.split("x")))
@@ -56,12 +63,13 @@ def model_frame(image: np.ndarray, key: str, shape: tuple[int, int]) -> np.ndarr
 
 
 class OpenYamRollout:
-    def __init__(self, camera_shapes: list[tuple[int, int]], *, robot="anvil", gain=1.0) -> None:
+    def __init__(self, camera_shapes: list[tuple[int, int]], *, robot="anvil", gain=1.0, task="lift-blue") -> None:
+        self.task = task
         joint_prefix = "joint" if robot == "i2rt" else "joint_"
         arm_joints = [[f"{side}_{joint_prefix}{joint}" for joint in range(1, 7)] for side in SIDES]
         site_suffix = "grasp_site" if robot == "i2rt" else "ora_tcp"
         self.tcp_sites = [f"{side}_{site_suffix}" for side in SIDES]
-        model = self.model = load_model(robot, tabletop_task=True)
+        model = self.model = load_model(robot, tabletop_task=True, box_task=task == "put-cubes-in-box")
         model.vis.global_.offheight = max(720, *(height for height, _ in camera_shapes))
         model.vis.global_.offwidth = max(1280, *(width for _, width in camera_shapes))
         self.data = mujoco.MjData(model)
@@ -93,9 +101,38 @@ class OpenYamRollout:
         self.blue_start_z = float(self.data.body("blue_block").xpos[2])
         self.blue_max_z = self.blue_start_z
         self.lift_streak = self.max_lift_streak = 0
+        self.box_streak = 0
         self.start_time = float(self.data.time)
         self.control_tick = 0
         self.target = self.measured_joints()
+
+    def box_placements(self) -> dict[str, bool]:
+        """Count complete cube footprints, stable support and release from robot geoms."""
+        bottom = self.model.geom("box_bottom")
+        centre = bottom.pos[:2]
+        half_size = np.array([0.10, 0.14])
+        floor_z = bottom.pos[2] + bottom.size[2]
+        cube_ids = {self.model.geom(f"{colour}_block_geom").id for colour in ("blue", "orange")}
+        support_ids = {self.model.geom(f"box_{part}").id for part in ("bottom", "front", "back", "left", "right")}
+        placements = {}
+        for colour in ("blue", "orange"):
+            name = f"{colour}_block"
+            geom = self.data.geom(f"{name}_geom")
+            extent = np.abs(geom.xmat.reshape(3, 3)) @ self.model.geom(geom.id).size
+            inside = np.all(np.abs(geom.xpos[:2] - centre) + extent[:2] <= half_size + 0.002)
+            above_floor = floor_z - 0.003 <= geom.xpos[2] - extent[2]
+            near_box = geom.xpos[2] <= floor_z + 0.08
+            touching = {
+                int(contact.geom2 if contact.geom1 == geom.id else contact.geom1)
+                for contact in self.data.contact
+                if geom.id in (contact.geom1, contact.geom2) and contact.dist <= 0.001
+            }
+            allowed = support_ids | (cube_ids - {geom.id})
+            supported = bool(touching & allowed)
+            released = touching <= allowed
+            slow = np.linalg.norm(self.data.joint(f"{name}_joint").qvel[:3]) < 0.03
+            placements[colour] = bool(inside and above_floor and near_box and supported and released and slow)
+        return placements
 
     def estimate_gain(self) -> np.ndarray:
         """Fit each arm joint's response from two settled, free-space probes."""
@@ -151,6 +188,8 @@ class OpenYamRollout:
         lift = float(self.data.body("blue_block").xpos[2]) - self.blue_start_z
         self.lift_streak = self.lift_streak + 1 if lift >= 0.05 else 0
         self.max_lift_streak = max(self.max_lift_streak, self.lift_streak)
+        if self.task == "put-cubes-in-box":
+            self.box_streak = self.box_streak + 1 if all(self.box_placements().values()) else 0
         if self.record_frame is not None:
             self.record_frame()
 
@@ -216,7 +255,7 @@ def record_video(sim: OpenYamRollout, path: Path):
 
 async def run_rollout(
     model_url: str, prompt: str, chunks: int, video: Path | None, *,
-    robot="anvil", gain=1.0, mode=None, seed=None,
+    robot="anvil", gain=1.0, mode=None, seed=None, task="lift-blue",
 ) -> dict:
     async with StreamingPolicyClient(model_url, robot_id="openyam-sim", timeout_s=45.0) as policy:
         hello = policy.hello
@@ -237,7 +276,7 @@ async def run_rollout(
             if hello.get("max_image_tokens") is not None
             else [tuple(shape[:2]) for shape in hello["camera_shapes"]]
         )
-        sim = OpenYamRollout(camera_shapes, robot=robot, gain=gain)
+        sim = OpenYamRollout(camera_shapes, robot=robot, gain=gain, task=task)
         estimated = sim.estimate_gain() if mode is not None else None
         if mode == "adaptive":
             # Limit amplification when the probe has weak or non-monotonic motion.
@@ -282,6 +321,10 @@ async def run_rollout(
         print(f"Largest final arm-joint change: {delta:.4f} rad")
         print(f"Blue block peak lift: {sim.blue_max_z - sim.blue_start_z:.4f} m")
         print(f"Longest hold above 5 cm: {sim.max_lift_streak / CONTROL_HZ:.2f}s")
+        placements = sim.box_placements() if task == "put-cubes-in-box" else None
+        success = sim.box_streak >= HOLD_TICKS if placements is not None else sim.max_lift_streak >= HOLD_TICKS
+        if placements is not None:
+            print(f"Released cubes inside box: {sum(placements.values())}/2; task success: {success}")
         return {
             "robot": robot,
             "mode": mode,
@@ -290,6 +333,7 @@ async def run_rollout(
             "command_multipliers": sim.correction.tolist(),
             "arm_joints": [sim.joint_names[i] for i in ARM_JOINTS],
             "prompt": prompt,
+            "task": task,
             "policy_seed": seed,
             "requested_chunks": chunks,
             "executed_chunks": executed,
@@ -297,14 +341,20 @@ async def run_rollout(
             "peak_lift_m": sim.blue_max_z - sim.blue_start_z,
             "final_lift_m": float(sim.data.body("blue_block").xpos[2]) - sim.blue_start_z,
             "longest_hold_s": sim.max_lift_streak / CONTROL_HZ,
-            "success": sim.max_lift_streak >= HOLD_TICKS,
+            "box_placements": placements,
+            "final_box_hold_s": sim.box_streak / CONTROL_HZ,
+            "final_cube_positions": {
+                colour: sim.data.body(f"{colour}_block").xpos.tolist() for colour in ("blue", "orange")
+            },
+            "success": success,
         }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="Ora streaming WebSocket URL")
-    parser.add_argument("--prompt", default="Pick up the blue cube.")
+    parser.add_argument("--prompt", help="override the selected task's instruction")
+    parser.add_argument("--task", choices=tuple(TASK_PROMPTS), default="lift-blue")
     parser.add_argument("--chunks", type=int, default=8)
     parser.add_argument("--video", type=Path, help="record the simulator view as an MP4 with ffmpeg")
     parser.add_argument("--robot", choices=("i2rt", "anvil"), default="anvil")
@@ -317,12 +367,14 @@ def main() -> None:
         parser.error("--chunks must be positive")
     if not 0.0 < args.gain <= 1.0:
         parser.error("--gain must be in (0, 1]")
+    if args.task == "put-cubes-in-box" and args.robot != "anvil":
+        parser.error("the box task currently uses --robot anvil")
     for path in (args.video, args.report):
         if path is not None and path.exists():
             parser.error(f"output already exists: {path}")
     report = asyncio.run(run_rollout(
-        args.model, args.prompt, args.chunks, args.video,
-        robot=args.robot, gain=args.gain, mode=args.mode, seed=args.seed,
+        args.model, args.prompt or TASK_PROMPTS[args.task], args.chunks, args.video,
+        robot=args.robot, gain=args.gain, mode=args.mode, seed=args.seed, task=args.task,
     ))
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)

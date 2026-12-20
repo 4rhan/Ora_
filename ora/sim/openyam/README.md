@@ -78,6 +78,18 @@ MUJOCO_GL=egl python -m ora.sim.openyam.rollout --model ws://127.0.0.1:18379 --c
 To record the overview camera, add `--video outputs/openyam-ora.mp4` with
 `ffmpeg` installed.
 
+For the harder task, add an open gray box and ask Ora to place both cubes inside:
+
+```bash
+MUJOCO_GL=egl ora/sim/openyam/.venv/bin/python -m ora.sim.openyam.rollout \
+  --model ws://127.0.0.1:18379 --robot anvil --task put-cubes-in-box \
+  --seed 0 --chunks 180 --report outputs/two-cubes-box.json --video outputs/two-cubes-box.mp4
+```
+
+Success requires both complete cube footprints inside the box, supported by the
+box or the other cube, moving below 3 cm/s, and without contact with the robot,
+for at least the final 0.5 seconds. A pickup or one cube in the box does not pass.
+
 This headless rollout sends the top and two wrist views and both measured
 tool poses. It applies Ora's 30 Hz action chunks through the existing Ora IK
 controller and reports joint movement and peak blue-block lift. It uses a
